@@ -155,3 +155,9 @@ Zonder bevestiging draait de proef zonder model. Controleer eerst dat de sleutel
 bij een gratis Google-project zonder actieve facturering hoort en zet dan
 de repositoryvariabele `DECISION_FREE_PROJECT_CONFIRMED` op `true`.
 De proef gebruikt geen Flash of Google-embeddings. De reguliere publicatie blijft ongewijzigd.
+
+Voor een lokale proef kun je `DECISION_PROFILE_FILE` naar een privébestand
+laten wijzen, bijvoorbeeld de JSON-export van de reader. Zet het profiel niet in
+de repository. Drie netto stemmen op verschillende berichten geven een rubriek
+meer of minder gewicht; expliciete gewichten gaan voor. Alleen passende signalen
+gaan mee naar Decision. De export en leesgeschiedenis worden niet doorgestuurd.

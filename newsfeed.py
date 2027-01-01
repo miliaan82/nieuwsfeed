@@ -41,7 +41,8 @@ from defusedxml import ElementTree as SafeET
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from editorial_decision import editorial_review, editorial_selection
+from editorial_decision import editorial_review, editorial_selection, eligible_for_decision
+from editorial_profile import load_profile
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "config" / "sources.json"
@@ -1551,9 +1552,13 @@ def candidate_clusters(
     embeddings: dict[str, np.ndarray] | None = None,
     similarity_threshold: float = 0.78,
     dpg_similarity_threshold: float | None = None,
+    *,
+    include_headlines: bool = False,
 ) -> list[list[Article]]:
     # Headline-only Teletekst must not link otherwise unrelated clusters.
-    articles = [a for a in articles if a.content_kind != "headline"]
+    articles = [a for a in articles if a.content_kind != "headline" or (
+        include_headlines and eligible_for_decision(a)
+    )]
 
     window = timedelta(hours=window_hours)
     similarities: np.ndarray | None = None
@@ -1577,6 +1582,16 @@ def candidate_clusters(
         for right_index in range(left_index + 1, len(articles)):
             right = articles[right_index]
             if abs(left.published - right.published) > window:
+                continue
+            if "headline" in (left.content_kind, right.content_kind):
+                left_title, right_title = tokens[left_index][0], tokens[right_index][0]
+                if (
+                    left.content_kind != right.content_kind
+                    and len(left_title & right_title) >= 2
+                    and jaccard(left_title, right_title) >= .5
+                ):
+                    neighbors[left_index][right_index] = .5
+                    neighbors[right_index][left_index] = .5
                 continue
             threshold = (
                 dpg_similarity_threshold
@@ -2028,6 +2043,7 @@ def render_feed(
     aliases: dict[str, list[Article]] | None = None,
     editorial_labels: dict[str, dict[str, str]] | None = None,
     supporting: dict[str, list[Article]] | None = None,
+    source_context: dict[str, list[tuple[Article, str]]] | None = None,
     include_history_metadata: bool = False,
 ) -> bytes:
     ET.register_namespace("atom", ATOM_NS)
@@ -2057,26 +2073,38 @@ def render_feed(
         other_sources = sorted({a.source for a in (aliases or {}).get(article.article_id, [])} - {article.source})
         if other_sources:
             summary = " ".join(filter(None, (summary, "Ook gepubliceerd door: " + ", ".join(other_sources) + ".")))
-        if supporting and supporting.get(article.article_id):
+        extra_links = (supporting or {}).get(article.article_id, [])
+        context_links = (source_context or {}).get(article.article_id, [])
+        if extra_links or context_links:
             source_links = []
+            lens_links = []
             used_links = {article.link}
-            for other in supporting[article.article_id]:
+            for other, lens in [*((a, "") for a in extra_links), *context_links]:
                 url = canonicalize_url(other.link)
                 parts = urlsplit(url)
                 if parts.scheme != "https" or not parts.hostname or parts.username is not None or url in used_links:
                     continue
                 used_links.add(url)
-                source_links.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(other.source)}</a>')
-            if source_links:
+                target = lens_links if lens else source_links
+                label = f"{other.source} (bronprofiel: {lens})" if lens else other.source
+                target.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>')
+            if source_links or lens_links:
                 body = f"<p>{html.escape(summary)}</p>" if summary else ""
-                summary = body + "<p>Andere invalshoeken: " + " · ".join(source_links) + "</p>"
+                summary = body
+                if source_links:
+                    summary += "<p>Andere invalshoeken: " + " · ".join(source_links) + "</p>"
+                if lens_links:
+                    summary += "<p>Ook bij: " + " · ".join(lens_links) + "</p>"
         ET.SubElement(item, "description").text = summary
         ET.SubElement(item, "source", {"url": article.source_url}).text = article.source
         ET.SubElement(item, f"{{{NF_NS}}}articleId").text = article.article_id
         ET.SubElement(item, f"{{{NF_NS}}}fetchedAt").text = article.fetched_at.isoformat()
         if article.content_kind == "headline":
             ET.SubElement(item, f"{{{NF_NS}}}contentKind").text = "headline"
-        for field in ("page", "editorial", "uncertainty"):
+        for field in (
+            ("page", "editorial", "uncertainty", "angle", "sourceView", "priority")
+            if editorial_labels is not None else ()
+        ):
             label = (editorial_labels or {}).get(article.article_id, {}).get(field)
             if label:
                 ET.SubElement(item, f"{{{NF_NS}}}{field}").text = label
@@ -2309,18 +2337,22 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
         else {"state": "rss_only", "enriched": 0, "cached": 0}
     )
     api_key = os.getenv("GEMINI_API_KEY")
-    editorial_labels, supporting = {}, {}
+    editorial_labels, supporting, source_context = {}, {}, {}
     if review_mode != "legacy":
+        profile_path = os.getenv("DECISION_PROFILE_FILE", "")
+        profile = load_profile(Path(profile_path).read_text(encoding="utf-8") if profile_path else "")
         embedding_status = {
             "state": "decision_only_jaccard", "model": "", "dimensions": 0,
             "available": 0, "remaining": 0, "articles_requested": 0,
         }
-        clusters = candidate_clusters(exact_unique, cluster_window_hours)
+        clusters = candidate_clusters(exact_unique, cluster_window_hours, include_headlines=True)
         decisions, relations, gemini_status = editorial_review(
             exact_unique, clusters, api_key, DEFAULT_EDITORIAL_CACHE, now, write_atomic,
+            profile=profile,
         )
         final_articles, editorial_labels, supporting = editorial_selection(
             exact_unique, clusters, decisions, relations,
+            profile=profile, source_context=source_context,
         )
         gemini_status["removed"] = len(exact_unique) - len(final_articles)
     else:
@@ -2379,7 +2411,7 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
 
     feed_bytes = render_feed(
         final_articles, now, public_base_url, aliases=aliases,
-        editorial_labels=editorial_labels, supporting=supporting,
+        editorial_labels=editorial_labels, supporting=supporting, source_context=source_context,
     )
     SafeET.fromstring(feed_bytes)  # Validate before replacing the published feed.
     write_atomic(public_dir / "feed.xml", feed_bytes)

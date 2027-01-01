@@ -12,12 +12,14 @@ from urllib.parse import urlsplit
 
 import requests
 
+from editorial_profile import LENSES, Profile, followed_person, source_view, topic_hint
+
 if TYPE_CHECKING:
     from newsfeed import Article
 
 MODEL = "gemini-decision-2"
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
-RUBRIC = "decision-editorial-v1"
+RUBRIC = "decision-editorial-v2"
 BATCH_SIZE = 16
 PAGES = {
     "p110_ai": "AI, technologie of agents",
@@ -48,6 +50,16 @@ RELATIONS = {
     "different": "Andere gebeurtenis, ook al is het onderwerp hetzelfde.",
     "unclear": "De metadata is niet toereikend om dit aan dezelfde gebeurtenis toe te wijzen.",
 }
+ANGLES = {
+    "report": "feitelijke berichtgeving",
+    "primary": "primaire verklaring, besluit of onderzoek in eigen naam",
+    "consequences": "gevolgen voor betrokkenen of maatschappij",
+    "technical": "technische of wetenschappelijke uitleg",
+    "analysis": "onderbouwde analyse",
+    "opinion": "expliciete mening of betoog",
+    "interview": "interview of rechtstreeks toegeschreven uitspraken",
+    "unclear": "niet afleidbaar uit de bronmetadata",
+}
 
 
 def safe_text(value, size):
@@ -59,8 +71,8 @@ def digest(value):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def item_input(article):
-    return {
+def item_input(article, profile):
+    data = {
         "bron": safe_text(article.source, 100),
         "kop": safe_text(article.title, 220),
         "omschrijving": safe_text(article.summary, 520),
@@ -68,6 +80,18 @@ def item_input(article):
         "rubriek": safe_text(article.section, 80),
         "datum": article.published.date().isoformat(),
     }
+    hint = topic_hint(article)
+    matched = followed_person(profile, article)
+    lens = source_view(profile, article)
+    if matched or hint in profile.topics:
+        data["voorkeur"] = {
+            "mogelijke_gevolgde_gast": matched,
+            "onderwerp": hint,
+            "gewicht": profile.topics.get(hint, 0),
+        }
+    if lens:
+        data["bronprofiel"] = LENSES[lens]
+    return data
 
 
 def choice(instructions, criteria):
@@ -89,11 +113,23 @@ def batch_payload(items, item_ids, pairs, inputs):
             f"Kies de hoofdrubriek van item {ref}, niet van de rest van de invoer.",
             {**PAGES, "other": "Anders of niet genoeg informatie"},
         )
+        questions[f"{ref}_angle"] = choice(
+            f"Welke invalshoek is aantoonbaar in artikel {ref} zelf? Negeer het algemene bronprofiel.",
+            ANGLES,
+        )
+        if "voorkeur" in inputs[article_id]:
+            questions[f"{ref}_fit"] = {
+                "type": "noul",
+                "instructions": f"Biedt artikel {ref} wezenlijke inhoud voor de meegegeven voorkeur? "
+                "Een gevolgde persoon telt alleen bij een inhoudelijke rol, niet bij een losse naamsvermelding. "
+                "Een negatief onderwerpgewicht telt niet als voorkeur. Gebruik dit niet als nieuwswaarde.",
+            }
     for left, right in pairs:
         a, b = positions[left], positions[right]
         questions[f"{a}_{b}"] = choice(
             f"Vergelijk uitsluitend {a} (links) en {b} (rechts): dezelfde concrete gebeurtenis "
-            "en welke bron voegt een materieel ander feit of perspectief toe?",
+            "en welke bron voegt een materieel ander feit of perspectief toe? "
+            "Negeer algemene bronprofielen bij het vaststellen van verschillen tussen artikelen.",
             RELATIONS,
         )
     return {
@@ -144,7 +180,7 @@ def decision_choice(answer, allowed):
     return value, min(confidence, scores[value])
 
 
-def parse_item(answers, ref):
+def parse_item(answers, ref, has_preference=False):
     result = {}
     for field in SHAPE:
         answer = answers.get(f"{ref}_{field}")
@@ -153,6 +189,13 @@ def parse_item(answers, ref):
         result[field] = probability(answer.get("noul"))
     page, confidence = decision_choice(answers.get(f"{ref}_page"), {*PAGES, "other"})
     result["page"] = page if confidence >= .75 and page in PAGES else ""
+    angle, confidence = decision_choice(answers.get(f"{ref}_angle"), ANGLES)
+    result["angle"] = angle if confidence >= .75 and angle != "unclear" else ""
+    if has_preference:
+        fit = answers.get(f"{ref}_fit")
+        if not isinstance(fit, dict) or fit.get("type") != "noul":
+            raise ValueError("Invalid preference assessment")
+        result["fit"] = probability(fit.get("noul"))
     return result
 
 
@@ -219,16 +262,22 @@ def read_cache(path):
     return {"version": RUBRIC, "items": {}, "pairs": {}, "pause_until": ""}
 
 
-def editorial_review(articles, clusters, key, path, now, save, max_requests=8):
+def editorial_review(articles, clusters, key, path, now, save, max_requests=8, *, profile=None):
+    profile = profile or Profile()
     eligible = [a for a in articles if eligible_for_decision(a)]
     allowed = {a.article_id for a in eligible}
-    inputs = {a.article_id: item_input(a) for a in eligible}
+    inputs = {a.article_id: item_input(a, profile) for a in eligible}
     hashes = {i: digest([MODEL, RUBRIC, value]) for i, value in inputs.items()}
+    # Preferences never affect the pair judgment or its cached result.
+    relation_hashes = {
+        i: digest({k: v for k, v in value.items() if k not in {"voorkeur", "bronprofiel"}})
+        for i, value in inputs.items()
+    }
     cache = read_cache(path)
     item_cache, pair_cache = cache["items"], cache["pairs"]
     groups = plan_groups(eligible, [[a for a in c if a.article_id in allowed] for c in clusters])
     pair_ids = {
-        pair: digest([MODEL, RUBRIC, [(i, hashes[i]) for i in pair]])
+        pair: digest([MODEL, RUBRIC, [(i, relation_hashes[i]) for i in pair]])
         for group in groups
         for pair in combinations(sorted(a.article_id for a in group), 2)
     }
@@ -277,7 +326,10 @@ def editorial_review(articles, clusters, key, path, now, save, max_requests=8):
             status["articles_sent"] += len(batch)
             try:
                 answers = request_batch(payload, key)
-                item_updates = {hashes[i]: parse_item(answers, positions[i]) for i in new_items}
+                item_updates = {
+                    hashes[i]: parse_item(answers, positions[i], "voorkeur" in inputs[i])
+                    for i in new_items
+                }
                 pair_updates = {
                     pair_ids[a, b]: decision_choice(
                         answers.get(f"{positions[a]}_{positions[b]}"), RELATIONS,
@@ -309,14 +361,15 @@ def editorial_review(articles, clusters, key, path, now, save, max_requests=8):
     return item_decisions, relations, status
 
 
-def editorial_selection(articles, clusters, decisions, relations):
+def editorial_selection(articles, clusters, decisions, relations, *, profile=None, source_context=None):
+    profile = profile or Profile()
     visible, labels, supporting = [], {}, {}
     by_id = {a.article_id: a for a in articles}
 
     def reject(item):
         evidence = decisions.get(item.article_id)
-        return evidence and evidence["noise"] >= .95 and max(
-            evidence["public"], evidence["practical"], evidence["analysis"],
+        return evidence and evidence.get("noise", 0) >= .95 and max(
+            evidence.get("public", 1), evidence.get("practical", 1), evidence.get("analysis", 1),
         ) <= .15
 
     def relation(left, right):
@@ -335,13 +388,21 @@ def editorial_selection(articles, clusters, decisions, relations):
 
     def label(item):
         result = decisions.get(item.article_id, {})
+        interest = profile.topics.get(result.get("page") or topic_hint(item), 0)
         route = (
             "kern" if result.get("public", 0) >= .75 else
             "duiding" if result.get("analysis", 0) >= .75 else
-            "praktisch" if result.get("practical", 0) >= .75 else "twijfel"
+            "praktisch" if result.get("practical", 0) >= .75 else
+            "praktisch" if result.get("fit", 0) >= .85 and result.get("noise", 1) <= .15 else "twijfel"
         ) if result else ""
         return {
             "page": result.get("page", ""), "editorial": ROUTES.get(route, ""),
+            "angle": ANGLES.get(result.get("angle", ""), ""),
+            "sourceView": LENSES.get(source_view(profile, item), ""),
+            "priority": (
+                "plus" if result.get("fit", 0) >= .85 and result.get("noise", 1) <= .15 else
+                "minus" if result and interest < 0 and result.get("public", 1) <= .20 else ""
+            ),
             "uncertainty": "hoog" if result.get("uncertain", 0) >= .9 else "",
         }
 
@@ -368,4 +429,15 @@ def editorial_selection(articles, clusters, decisions, relations):
             supporting[anchor.article_id] = [
                 a for a in bundle if a != best and relation(best, a) in {"right_adds", "both_add"}
             ]
+            if source_context is not None:
+                used = {source_view(profile, a) for a in [best, *supporting[anchor.article_id]]}
+                for other in bundle:
+                    lens = source_view(profile, other)
+                    if (
+                        lens and lens not in used and other.source != best.source
+                        and not (other.source_group and other.source_group == best.source_group)
+                        and other not in supporting[anchor.article_id]
+                    ):
+                        source_context[anchor.article_id] = [(other, LENSES[lens])]
+                        break
     return visible, labels, supporting

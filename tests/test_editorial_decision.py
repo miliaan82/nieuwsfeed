@@ -10,7 +10,8 @@ from xml.etree import ElementTree
 import requests
 
 from editorial_decision import BATCH_SIZE, SHAPE, editorial_review, editorial_selection
-from newsfeed import Article, NF_NS, SourceStatus, build, render_feed, write_atomic
+from editorial_profile import load_profile
+from newsfeed import Article, NF_NS, SourceStatus, build, candidate_clusters, render_feed, write_atomic
 
 NOW = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
 
@@ -27,7 +28,7 @@ def answers(payload):
         if question["type"] == "noul":
             result[key] = {"type": "noul", "noul": .9}
         else:
-            winner = "p140_nl" if key.endswith("_page") else "both_add"
+            winner = "p140_nl" if key.endswith("_page") else "report" if key.endswith("_angle") else "both_add"
             result[key] = {"type": "choice", "choice": winner, "confidence": 1,
                            "probabilities": {option: int(option == winner) for option in question["criteria"]}}
     return result
@@ -49,7 +50,7 @@ class EditorialDecisionTests(unittest.TestCase):
             )
             self.assertEqual(call.call_count, 1)
             payload = call.call_args.args[0]
-            self.assertEqual(len(payload["questions"]), 3 * (len(SHAPE) + 1) + 1)
+            self.assertEqual(len(payload["questions"]), 3 * (len(SHAPE) + 2) + 1)
             for value in ("example@foo.org", "privaat", "Geen inzending", "https://", "dummy"):
                 self.assertNotIn(value, json.dumps(payload))
             self.assertEqual(set(decisions), {"a", "b", "c"})
@@ -74,6 +75,46 @@ class EditorialDecisionTests(unittest.TestCase):
                 self.assertEqual(status["state"], "quota_cooldown")
                 self.assertEqual(len(editorial_selection(items, [], decisions, relations)[0]), len(items))
             self.assertEqual(call.call_count, 1)
+
+    def test_followed_person_and_feedback_share_only_relevant_hint(self):
+        data = {"version":1,"people":["Voorbeeld Persoon"],"feedback":[
+            {"id":f"{n:064x}","topic":"p110_ai","value":1} for n in range(3)
+        ]}
+        profile = load_profile(json.dumps(data))
+        self.assertEqual(profile.topics, {"p110_ai":1})
+        a = article("a", "Een inhoudelijke uitleg over Gemini")
+        a.title = "Gesprek over Gemini"
+        a.author = "Voorbeeld Persoon"
+        b = article("b")
+        with patch("editorial_decision.request_batch", side_effect=lambda payload, key: answers(payload)) as call:
+            results, _, _ = editorial_review([a,b], [], "dummy", self.cache, NOW, write_atomic, profile=profile)
+        payload = call.call_args.args[0]
+        self.assertNotIn("Voorbeeld Persoon", payload["input"])
+        self.assertNotIn(data["feedback"][0]["id"], payload["input"])
+        self.assertEqual(payload["input"].count("mogelijke_gevolgde_gast"), 1)
+        self.assertEqual(results["a"]["fit"], .9)
+        self.assertNotIn("fit",results["b"])
+
+    def test_headline_can_join_but_source_lens_is_not_article_angle(self):
+        a = article("a", source="NOS Teletekst")
+        a.content_kind = "headline"
+        a.title = "Kamer stemt over stroomnet"
+        b = article("b", "De Kamer heeft over uitbreiding van het stroomnet gestemd.", "NOS", minutes=1)
+        b.title = "Kamer stemt over uitbreiding stroomnet"
+        groups = candidate_clusters([a,b], 36, include_headlines=True)
+        self.assertEqual(len(groups),1)
+        profile = load_profile('{"version":1,"source_views":{"NOS Teletekst":"regional"}}')
+        source_links = {}
+        visible, labels, supporting = editorial_selection(
+            [a,b],groups,{}, {("a","b"):("duplicate",.98)}, profile=profile, source_context=source_links,
+        )
+        self.assertEqual((visible[0].article_id,visible[0].source),("a","NOS"))
+        self.assertEqual(supporting["a"],[])
+        self.assertEqual(source_links["a"],[(a,"regionale gevolgen")])
+        xml=render_feed(visible,NOW,"https://example.org", editorial_labels=labels,source_context=source_links)
+        text=ElementTree.fromstring(xml).findtext("./channel/item/description")
+        self.assertIn("bronprofiel: regionale gevolgen",text)
+        self.assertNotIn("Andere invalshoeken",text)
 
     def test_invalid_answer_fails_open(self):
         a = article("a")
