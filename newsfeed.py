@@ -41,6 +41,8 @@ from defusedxml import ElementTree as SafeET
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from editorial_decision import editorial_review, editorial_selection
+
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "config" / "sources.json"
 DEFAULT_PUBLIC = ROOT / "public"
@@ -51,6 +53,7 @@ DEFAULT_EMBEDDING_CACHE = DEFAULT_CACHE_DIR / "embeddings.json"
 DEFAULT_METADATA_CACHE = DEFAULT_CACHE_DIR / "metadata.json"
 DEFAULT_PREVIOUS_FEED_CACHE = DEFAULT_CACHE_DIR / "previous-feed.xml"
 DEFAULT_REVIEW_CACHE = DEFAULT_CACHE_DIR / "gemini-reviews.json"
+DEFAULT_EDITORIAL_CACHE = DEFAULT_CACHE_DIR / "editorial-decisions.json"
 DEFAULT_ARCHIVE_SEEN = DEFAULT_CACHE_DIR / "archive-first-seen.json"
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_EMBEDDING_ENDPOINT = (
@@ -2023,6 +2026,8 @@ def render_feed(
     public_base_url: str,
     *,
     aliases: dict[str, list[Article]] | None = None,
+    editorial_labels: dict[str, dict[str, str]] | None = None,
+    supporting: dict[str, list[Article]] | None = None,
     include_history_metadata: bool = False,
 ) -> bytes:
     ET.register_namespace("atom", ATOM_NS)
@@ -2052,12 +2057,29 @@ def render_feed(
         other_sources = sorted({a.source for a in (aliases or {}).get(article.article_id, [])} - {article.source})
         if other_sources:
             summary = " ".join(filter(None, (summary, "Ook gepubliceerd door: " + ", ".join(other_sources) + ".")))
+        if supporting and supporting.get(article.article_id):
+            source_links = []
+            used_links = {article.link}
+            for other in supporting[article.article_id]:
+                url = canonicalize_url(other.link)
+                parts = urlsplit(url)
+                if parts.scheme != "https" or not parts.hostname or parts.username is not None or url in used_links:
+                    continue
+                used_links.add(url)
+                source_links.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(other.source)}</a>')
+            if source_links:
+                body = f"<p>{html.escape(summary)}</p>" if summary else ""
+                summary = body + "<p>Andere invalshoeken: " + " · ".join(source_links) + "</p>"
         ET.SubElement(item, "description").text = summary
         ET.SubElement(item, "source", {"url": article.source_url}).text = article.source
         ET.SubElement(item, f"{{{NF_NS}}}articleId").text = article.article_id
         ET.SubElement(item, f"{{{NF_NS}}}fetchedAt").text = article.fetched_at.isoformat()
         if article.content_kind == "headline":
             ET.SubElement(item, f"{{{NF_NS}}}contentKind").text = "headline"
+        for field in ("page", "editorial", "uncertainty"):
+            label = (editorial_labels or {}).get(article.article_id, {}).get(field)
+            if label:
+                ET.SubElement(item, f"{{{NF_NS}}}{field}").text = label
         if include_history_metadata:
             if article.author:
                 ET.SubElement(item, f"{{{NF_NS}}}author").text = article.author
@@ -2076,6 +2098,7 @@ def display_ai_state(state: str) -> str:
         "failed_exact_only": "Geen nieuwe AI-beslissingen (Gemini faalde)",
         "quota_cooldown": "Gemini gepauzeerd na quota-melding",
         "embedding_failed_exact_only": "Geen nieuwe AI-beslissingen (embeddings faalden)",
+        "decision_budget": "Decision 2 heeft nieuwe items beoordeeld; resterende items wachten",
     }
     return labels.get(state, state)
 
@@ -2090,6 +2113,7 @@ def display_embedding_state(state: str) -> str:
         "quota_cooldown_jaccard": "Embeddings gepauzeerd na quota-melding",
         "failed_partial_jaccard": "Gedeeltelijke embeddings met lokale fallback",
         "failed_jaccard": "Lokale voorselectie (embeddings faalden)",
+        "decision_only_jaccard": "Lokale voorselectie (geen Google-embeddings)",
     }
     return labels.get(state, state)
 
@@ -2180,7 +2204,7 @@ def render_status_page(status: dict[str, Any]) -> str:
     <div class="card{embedding_warning}"><strong>{html.escape(display_embedding_state(embedding_state))}</strong><br>
       <span class="muted">{status["embeddings"]["available"]} beschikbaar, {status["embeddings"]["remaining"]} resterend</span></div>
     <div class="card{warning}"><strong>{html.escape(display_ai_state(ai_state))}</strong><br>
-      <span class="muted">{status["gemini"]["removed"]} semantische dubbelen verwijderd</span></div>
+      <span class="muted">{status["gemini"]["removed"]} items niet apart gepubliceerd</span></div>
   </section>
   <h2>Bronnen</h2>
   <div style="overflow-x:auto"><table>
@@ -2200,6 +2224,9 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
         config["sources"], now, history_hours
     )
     model = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+    review_mode = os.getenv("NEWSFEED_REVIEW_MODE", "legacy")
+    if review_mode not in {"legacy", "decision_shadow", "decision"}:
+        raise ValueError("NEWSFEED_REVIEW_MODE moet legacy, decision_shadow of decision zijn")
     embedding_model = os.getenv(
         "GEMINI_EMBEDDING_MODEL", config.get("embedding_model", DEFAULT_EMBEDDING_MODEL)
     )
@@ -2274,37 +2301,45 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
     aliases: dict[str, list[Article]] = {}
     exact_unique, content_removed = exact_deduplicate(history, aliases)
     exact_removed = url_removed + content_removed
-    metadata_status = enrich_missing_summaries(
-        exact_unique,
-        config["sources"],
-        metadata_minimum_chars,
-        metadata_max_pages,
+    metadata_status = (
+        enrich_missing_summaries(
+            exact_unique, config["sources"], metadata_minimum_chars, metadata_max_pages,
+        )
+        if review_mode == "legacy"
+        else {"state": "rss_only", "enriched": 0, "cached": 0}
     )
     api_key = os.getenv("GEMINI_API_KEY")
-    embeddings, embedding_status = get_embeddings(
-        [article for article in exact_unique if article.content_kind != "headline"],
-        api_key,
-        embedding_model,
-        embedding_dimensions,
-        embedding_batch_size,
-        embedding_max_new,
-    )
-    clusters = candidate_clusters(
-        exact_unique,
-        cluster_window_hours,
-        embeddings,
-        embedding_similarity_threshold,
-        dpg_similarity_threshold,
-    )
-    final_articles, gemini_status = review_with_gemini(
-        exact_unique,
-        clusters,
-        api_key,
-        model,
-        DEFAULT_REVIEW_CACHE,
-        aliases=aliases,
-        submission_enabled=not embedding_status["state"].startswith(("failed", "quota_cooldown")),
-    )
+    editorial_labels, supporting = {}, {}
+    if review_mode != "legacy":
+        embedding_status = {
+            "state": "decision_only_jaccard", "model": "", "dimensions": 0,
+            "available": 0, "remaining": 0, "articles_requested": 0,
+        }
+        clusters = candidate_clusters(exact_unique, cluster_window_hours)
+        decisions, relations, gemini_status = editorial_review(
+            exact_unique, clusters, api_key, DEFAULT_EDITORIAL_CACHE, now, write_atomic,
+        )
+        final_articles, editorial_labels, supporting = editorial_selection(
+            exact_unique, clusters, decisions, relations,
+        )
+        gemini_status["removed"] = len(exact_unique) - len(final_articles)
+    else:
+        embeddings, embedding_status = get_embeddings(
+            [article for article in exact_unique if article.content_kind != "headline"],
+            api_key,
+            embedding_model,
+            embedding_dimensions,
+            embedding_batch_size,
+            embedding_max_new,
+        )
+        clusters = candidate_clusters(
+            exact_unique, cluster_window_hours, embeddings, embedding_similarity_threshold,
+            dpg_similarity_threshold,
+        )
+        final_articles, gemini_status = review_with_gemini(
+            exact_unique, clusters, api_key, model, DEFAULT_REVIEW_CACHE, aliases=aliases,
+            submission_enabled=not embedding_status["state"].startswith(("failed", "quota_cooldown")),
+        )
     final_articles = [
         article
         for article in final_articles
@@ -2325,7 +2360,10 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
         "articles_after_exact_deduplication": len(exact_unique),
         "articles_published": len(final_articles),
         "exact_duplicates_removed": exact_removed,
-        "bundled_items": sum(bool(aliases.get(article.article_id)) for article in final_articles),
+        "bundled_items": sum(
+            bool(aliases.get(article.article_id) or supporting.get(article.article_id))
+            for article in final_articles
+        ),
         "metadata": metadata_status,
         "embeddings": {
             **embedding_status,
@@ -2333,12 +2371,16 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
             "dpg_similarity_threshold": dpg_similarity_threshold,
         },
         "gemini": gemini_status,
+        "review_mode": review_mode,
         "sources_ok": sum(source.ok for source in source_statuses),
         "sources_failed": sum(not source.ok for source in source_statuses),
         "sources": [asdict(source) for source in source_statuses],
     }
 
-    feed_bytes = render_feed(final_articles, now, public_base_url, aliases=aliases)
+    feed_bytes = render_feed(
+        final_articles, now, public_base_url, aliases=aliases,
+        editorial_labels=editorial_labels, supporting=supporting,
+    )
     SafeET.fromstring(feed_bytes)  # Validate before replacing the published feed.
     write_atomic(public_dir / "feed.xml", feed_bytes)
     # Keep both sides of each decision for validation on future runs. Never feed
