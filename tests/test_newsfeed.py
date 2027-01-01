@@ -1,3 +1,4 @@
+import json
 import re
 import unittest
 import xml.etree.ElementTree as ET
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import numpy as np
+import requests
 
 from newsfeed import (
     Article,
@@ -32,6 +34,28 @@ from newsfeed import (
 )
 
 NOW = datetime(2026, 9, 22, 12, 0, tzinfo=timezone.utc)
+
+
+def decision(item="b", target="a", source="Test", **overrides):
+    return {
+        "id": item,
+        "duplicate_of": target,
+        "same_story_group": True,
+        "duplicate_within_source_group": False,
+        "has_new_facts_or_angle": False,
+        "content_kind": "news",
+        "keep_in_feed": False,
+        "preferred_source_hint": source,
+        **overrides,
+    }
+
+
+def decision_response(*decisions):
+    response = Mock()
+    response.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": json.dumps({"decisions": decisions})}]}}]
+    }
+    return response
 
 
 def article(article_id: str, title: str, link: str, summary: str, source: str = "Test") -> Article:
@@ -463,7 +487,7 @@ class NewsfeedTests(unittest.TestCase):
                     "content": {
                         "parts": [
                             {
-                                "text": '{"remove":[{"id":"b","duplicate_of":"a","reason":"redundant"}]}'
+                                "text": json.dumps({"decisions": [decision()]})
                             }
                         ]
                     }
@@ -501,7 +525,7 @@ class NewsfeedTests(unittest.TestCase):
                     "content": {
                         "parts": [
                             {
-                                "text": '{"remove":[{"id":"b","duplicate_of":"a","reason":"redundant"}]}'
+                                "text": json.dumps({"decisions": [decision()]})
                             }
                         ]
                     }
@@ -576,7 +600,7 @@ class NewsfeedTests(unittest.TestCase):
         response.raise_for_status.return_value = None
         response.json.return_value = {
             "candidates": [
-                {"content": {"parts": [{"text": '{"remove":[{"id":"onbekend","duplicate_of":"a","reason":"x"}]}'}]}}
+                {"content": {"parts": [{"text": json.dumps({"decisions": [decision(item="onbekend")]})}]}}
             ]
         }
         post.return_value = response
@@ -603,7 +627,7 @@ class NewsfeedTests(unittest.TestCase):
                     "content": {
                         "parts": [
                             {
-                                "text": '{"remove":[{"id":"b","duplicate_of":"a","reason":"redundant"}]}'
+                                "text": json.dumps({"decisions": [decision()]})
                             }
                         ]
                     }
@@ -641,7 +665,7 @@ class NewsfeedTests(unittest.TestCase):
                     "content": {
                         "parts": [
                             {
-                                "text": '{"remove":[{"id":"b","duplicate_of":"a","reason":"redundant"}]}'
+                                "text": json.dumps({"decisions": [decision()]})
                             }
                         ]
                     }
@@ -660,6 +684,119 @@ class NewsfeedTests(unittest.TestCase):
         root = ET.fromstring(feed)
         self.assertEqual(root.tag, "rss")
         self.assertEqual(root.findtext("./channel/item/title"), "Titel & nuance")
+
+    def test_exact_dpg_duplicates_prefer_configured_source_and_credit_other(self):
+        primary = article("a", "Proef met nieuwe subsidie", "https://a.example/1", "De subsidie start in juni.", "de Volkskrant")
+        secondary = article("b", primary.title, "https://b.example/2", primary.summary, "Trouw")
+        primary.source_group = secondary.source_group = "dpg"
+        primary.source_priority = 10
+        secondary.published += timedelta(hours=1)
+        aliases = {}
+        unique, removed = exact_deduplicate([primary, secondary], aliases)
+        self.assertEqual((unique, removed), ([primary], 1))
+        feed = render_feed(unique, NOW, "https://example.com", aliases=aliases)
+        self.assertIn("Ook gepubliceerd door: Trouw.", ET.fromstring(feed).findtext("./channel/item/description"))
+        self.assertEqual(primary.summary, "De subsidie start in juni.")
+
+    def test_same_headline_without_summaries_is_not_an_exact_duplicate(self):
+        a = article("a", "Grote verandering in de zorg", "https://a.example/1", "")
+        b = article("b", a.title, "https://b.example/2", "")
+        self.assertEqual(exact_deduplicate([a, b]), ([a, b], 0))
+
+    def test_dpg_threshold_and_teletekst_isolation(self):
+        a = article("a", "Rijksmuseum koopt schilderij", "https://a.example/1", "", "Trouw")
+        b = article("b", "Olieprijs loopt verder op", "https://b.example/2", "", "Het Parool")
+        t = article("t", a.title, "https://nos.nl/teletekst/112", "", "NOS Teletekst")
+        a.source_group = b.source_group = "dpg"
+        t.content_kind = "headline"
+        vectors = {key: np.array(vector) for key, vector in {
+            "a": [1.0, 0.0], "b": [0.8, 0.6], "t": [1.0, 0.0]
+        }.items()}
+        self.assertEqual(candidate_clusters([a, b, t], 24, vectors, 0.85, 0.78), [[a, b]])
+        b.source_group = "bnr"
+        self.assertEqual(candidate_clusters([a, b, t], 24, vectors, 0.85, 0.78), [])
+
+    @patch("newsfeed.requests.post")
+    def test_distinct_angle_and_invalid_boolean_are_preserved(self, post):
+        items = [article(key, key, f"https://example.com/{key}", "Voldoende openbare informatie voor een inhoudelijke vergelijking.") for key in ("a", "b")]
+        for outcome, expected_state in (
+            (decision(has_new_facts_or_angle=True, keep_in_feed=True), "ok"),
+            (decision(has_new_facts_or_angle=True), "failed_exact_only"),
+            (decision(keep_in_feed="false"), "failed_exact_only"),
+            (decision(content_kind="analysis"), "failed_exact_only"),
+        ):
+            post.return_value = decision_response(outcome)
+            self.assertEqual(review_with_gemini(items, [items], "secret", "model")[1]["state"], expected_state)
+            self.assertEqual(review_with_gemini(items, [items], "secret", "model")[0], items)
+
+    @patch("newsfeed.requests.post")
+    def test_dpg_review_credits_other_source_and_releases_when_target_disappears(self, post):
+        a = article("a", "Uitgebreid verslag", "https://a.example/1", "Voldoende openbare informatie voor een inhoudelijke vergelijking.", "de Volkskrant")
+        b = article("b", "Verkorte editie", "https://b.example/2", "Voldoende openbare context bij dezelfde inhoudelijke vergelijking.", "Trouw")
+        a.source_group = b.source_group = "dpg"
+        post.return_value = decision_response(decision(source=a.source, duplicate_within_source_group=True))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "decisions.json"
+            for key in ("secret", None):
+                aliases = {}
+                reviewed, _ = review_with_gemini([a, b], [[a, b]], key, "model", path, aliases=aliases)
+                self.assertEqual(reviewed, [a])
+                self.assertEqual(aliases, {"a": [b]})
+            self.assertEqual(review_with_gemini([b], [], "secret", "model", path)[0], [b])
+            a.summary += " Correctie op het oorspronkelijke nieuws."
+            self.assertEqual(review_with_gemini([a, b], [[a, b]], "secret", "model", path)[0], [a, b])
+        post.assert_called_once()
+
+    @patch("newsfeed.requests.post")
+    def test_one_request_limit_and_quota_cooldown(self, post):
+        clusters = [
+            [article(f"{i}-{j}", "Titel", f"https://example.com/{i}/{j}", "Voldoende openbare gegevens voor een inhoudelijke beoordeling.") for j in range(4)]
+            for i in range(6)
+        ]
+        items = [item for cluster in clusters for item in cluster]
+        response = requests.Response()
+        response.status_code = 429
+        post.side_effect = requests.HTTPError(response=response)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "decisions.json"
+            first, status = review_with_gemini(items, clusters, "secret", "model", path)
+            self.assertEqual(first, items)
+            self.assertEqual(status["articles_submitted"], 12)
+            second, status = review_with_gemini(items, clusters, "secret", "model", path)
+            self.assertEqual(second, items)
+            self.assertEqual(status["state"], "quota_cooldown")
+        post.assert_called_once()
+
+    @patch("newsfeed.fetch_embedding_batch")
+    def test_embedding_quota_leaves_new_content_unsent_during_pause(self, fetch):
+        response = requests.Response()
+        response.status_code = 429
+        fetch.side_effect = requests.HTTPError(response=response)
+        first = article("a", "Een titel", "https://a.example/1", "Samenvatting")
+        second = article("b", "Andere titel", "https://b.example/2", "Andere samenvatting")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "embeddings.json"
+            get_embeddings([first], "secret", "embed", 3, 10, 10, path)
+            _, status = get_embeddings([second, first], "secret", "embed", 3, 10, 10, path)
+            self.assertEqual(status["state"], "quota_cooldown_jaccard")
+            self.assertEqual(status["requested"], 0)
+        fetch.assert_called_once()
+
+    @patch("newsfeed.requests.post")
+    def test_legacy_attempts_survive_schema_and_model_changes(self, post):
+        from newsfeed import review_content_id
+
+        items = [article(key, key, f"https://example.com/{key}", "Voldoende openbare informatie voor een inhoudelijke vergelijking.") for key in ("a", "b")]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "decisions.json"
+            path.write_text(json.dumps({
+                "version": 1,
+                "model": "old-model",
+                "attempted": [review_content_id(item) for item in items],
+                "removed": {review_content_id(items[1]): {"article_id": "b", "duplicate_of": "a"}},
+            }), encoding="utf-8")
+            self.assertEqual(review_with_gemini(items, [items], "secret", "new-model", path)[0], items)
+        post.assert_not_called()
 
 
 if __name__ == "__main__":

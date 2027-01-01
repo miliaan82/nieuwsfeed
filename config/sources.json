@@ -3,9 +3,10 @@
   "cluster_window_hours": 36,
   "embedding_model": "gemini-embedding-2",
   "embedding_dimensions": 768,
-  "embedding_similarity_threshold": 0.78,
+  "embedding_similarity_threshold": 0.85,
+  "dpg_embedding_similarity_threshold": 0.78,
   "embedding_batch_size": 20,
-  "embedding_max_new_per_run": 40,
+  "embedding_max_new_per_run": 15,
   "metadata_minimum_chars": 80,
   "metadata_max_pages_per_run": 30,
   "filters": {
@@ -61,6 +62,7 @@
   "sources": [
     {
       "name": "NU.nl",
+      "source_group": "nu",
       "url": "https://www.nu.nl/rss/Algemeen",
       "article_domains": ["nu.nl"],
       "language": "nl",
@@ -68,6 +70,7 @@
     },
     {
       "name": "NOS",
+      "source_group": "nos",
       "url": "https://feeds.nos.nl/nosnieuwsalgemeen",
       "article_domains": ["nos.nl"],
       "language": "nl",
@@ -75,6 +78,8 @@
     },
     {
       "name": "NOS Teletekst",
+      "source_group": "nos",
+      "content_kind": "headline",
       "url": "https://teletekst-data.nos.nl/webtekst?p=101",
       "source_url": "https://nos.nl/teletekst/101",
       "type": "teletekst_index",
@@ -93,6 +98,8 @@
     },
     {
       "name": "de Volkskrant",
+      "source_group": "dpg",
+      "source_priority": 10,
       "url": "https://www.volkskrant.nl/voorpagina/rss.xml",
       "article_domains": ["volkskrant.nl"],
       "language": "nl",
@@ -100,6 +107,8 @@
     },
     {
       "name": "Trouw",
+      "source_group": "dpg",
+      "source_priority": 20,
       "url": "https://www.trouw.nl/voorpagina/rss.xml",
       "article_domains": ["trouw.nl"],
       "language": "nl",
@@ -107,6 +116,8 @@
     },
     {
       "name": "AD",
+      "source_group": "dpg",
+      "source_priority": 40,
       "url": "https://www.ad.nl/home/rss.xml",
       "article_domains": ["ad.nl"],
       "language": "nl",
@@ -114,13 +125,24 @@
     },
     {
       "name": "Het Parool",
+      "source_group": "dpg",
+      "source_priority": 30,
       "url": "https://www.parool.nl/voorpagina/rss.xml",
       "article_domains": ["parool.nl"],
       "language": "nl",
       "enabled": true
     },
     {
+      "name": "BNR",
+      "source_group": "bnr",
+      "url": "https://static.bnr.nl/assets/bnr-next/rss/home.xml",
+      "article_domains": ["bnr.nl"],
+      "language": "nl",
+      "enabled": true
+    },
+    {
       "name": "The Guardian — Artificial Intelligence",
+      "source_group": "guardian",
       "url": "https://www.theguardian.com/technology/artificialintelligenceai/rss",
       "article_domains": ["theguardian.com"],
       "language": "en",

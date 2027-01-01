@@ -25,21 +25,22 @@ De gepubliceerde feed komt na het activeren van GitHub Pages beschikbaar op:
 6. Alleen wanneer een RSS-samenvatting ontbreekt of erg kort is, leest de bot een
    begrensd deel van de publieke artikelpagina om uitsluitend de OpenGraph- of
    meta-description op te halen. De artikeltekst wordt niet verwerkt.
-7. Gemini Embedding 2 maakt van de overgebleven RSS-metadata semantische
-   kandidaatclusters. Iedere ongewijzigde inhoudsversie wordt hiervoor maximaal
-   eenmaal aangeboden. De vectors worden privé gecachet; bij een API-fout neemt
-   de lokale tekstvergelijking het automatisch over.
-8. Alleen de titel, RSS-samenvatting/paginametadata en RSS-metadata van die
-   clusters gaan naar Gemini Flash voor de uiteindelijke behoudsbeslissing. Een
-   ongewijzigde inhoudsversie wordt ook daar maximaal eenmaal aangeboden; eerdere
-   geldige beslissingen worden uit de private cache hergebruikt.
+7. Embeddings en lokale woordoverlap selecteren kandidaatclusters. Tussen
+   DPG-kranten ligt de kandidaatdrempel lager; dat is geen verwijderregel.
+   Teletekst-koppen staan los van de clustering en gaan niet naar Google.
+8. Eén begrensd Flash-verzoek per run (maximaal vier clusters en twaalf artikelen)
+   vraagt om JSON-beslissingen op basis van openbare metadata, zonder gegenereerde
+   tekst. Met de bestaande cache wordt ongewijzigde inhoud niet opnieuw voor
+   dezelfde stap aangeboden. Een 429 pauzeert de getroffen stap zes uur; bij
+   een embeddingfout worden geen nieuwe Flash-beslissingen gevraagd.
 9. De workflow publiceert `public/feed.xml`, `public/index.html` en
    `public/status.json` rechtstreeks via GitHub Pages.
 
-Gemini werkt conservatief: dezelfde gebeurtenis is niet genoeg om iets te
-verwijderen. Nieuwe feiten, primaire bronnen, expertise, gevolgen, onzekerheid,
-correcties, nuances en wezenlijk andere interpretaties blijven behouden. Andere
-toon of framing zonder extra informatie is geen zelfstandig behoudsargument.
+Exacte en bevestigde DPG-dubbelen krijgen één voorkeurslink en vermelden de
+andere kranten in de beschrijving. Dezelfde gebeurtenis is niet genoeg om iets
+weg te laten: nieuwe feiten, expertise en andere invalshoeken blijven staan.
+Een gecachte beslissing vervalt als de vergelijking wijzigt of de voorkeurslink
+niet meer beschikbaar is in de historie.
 
 ### Fail-safe
 
@@ -98,9 +99,10 @@ Ondersteunde environment variables:
 | `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini-model-ID |
 | `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-2` | Model voor kandidaatclustering |
 | `EMBEDDING_DIMENSIONS` | `768` | Aantal dimensies per embedding |
-| `EMBEDDING_SIMILARITY_THRESHOLD` | `0.78` | Cosine-grens voor kandidaatclusters |
+| `EMBEDDING_SIMILARITY_THRESHOLD` | `0.85` | Cosine-grens voor kandidaatclusters |
+| `DPG_EMBEDDING_SIMILARITY_THRESHOLD` | `0.78` | Lagere kandidaatgrens tussen DPG-titels |
 | `EMBEDDING_BATCH_SIZE` | `20` | Artikelen per embedding-request |
-| `EMBEDDING_MAX_NEW_PER_RUN` | `40` | Maximum nieuwe embeddings per run |
+| `EMBEDDING_MAX_NEW_PER_RUN` | `15` | Maximum nieuwe embeddings per run |
 | `METADATA_MINIMUM_CHARS` | `80` | RSS-samenvattingen hieronder mogen worden verrijkt |
 | `METADATA_MAX_PAGES_PER_RUN` | `30` | Maximum artikelpagina's voor metadata per run |
 | `HISTORY_HOURS` | `72` | Maximale ouderdom van artikelen |
