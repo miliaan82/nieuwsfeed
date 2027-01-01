@@ -32,6 +32,8 @@ from newsfeed import (
     parse_beehiiv_archive_articles,
     parse_teletekst_index_articles,
     render_feed,
+    select_teletekst_headlines,
+    stable_teletekst_history,
     review_with_gemini,
     safe_metadata_url,
 )
@@ -851,6 +853,29 @@ class NewsfeedTests(unittest.TestCase):
             }), encoding="utf-8")
             self.assertEqual(review_with_gemini(items, [items], "secret", "new-model", path)[0], items)
         post.assert_not_called()
+
+
+    def test_teletekst_does_not_get_new_timestamp_at_every_poll(self):
+        old = article("old", "Eerder bericht", "https://nos.nl/teletekst/112", "", "NOS Teletekst")
+        repeated = article("old", old.title, old.link, "", old.source)
+        repeated.published = NOW + timedelta(hours=1)
+        gone = article("gone", "Verdwenen kop", "https://nos.nl/teletekst/113", "", old.source)
+        regular = article("regular", "Krant", "https://example.com/1", "Met omschrijving.", "NU.nl")
+        rows = stable_teletekst_history([repeated], [old, gone, regular], {old.source})
+        self.assertEqual([x.article_id for x in rows], ["old", "regular"])
+        self.assertEqual(rows[0].published, NOW)
+        self.assertIn(gone, stable_teletekst_history([], [gone], set()))
+
+    def test_teletekst_is_capped_and_prefers_regular_source_with_text(self):
+        config = {"sources": [{"name": "NOS Teletekst", "type": "teletekst_index"}]}
+        title = "Kamer stemt voor uitbreiding stroomnet"
+        byline = article("story", title, "https://example.com/1",
+                         "De Tweede Kamer heeft voor uitbreiding van het stroomnet gestemd.", "NOS")
+        duplicate = article("dupe", title, "https://nos.nl/teletekst/110", "", "NOS Teletekst")
+        other = [article(str(i), f"Afzonderlijk bericht {i}", f"https://nos.nl/teletekst/{120+i}",
+                         "", "NOS Teletekst") for i in range(10)]
+        selected = select_teletekst_headlines([duplicate, byline, *other], config)
+        self.assertEqual(selected, [byline, *other[:3]])
 
 
 if __name__ == "__main__":

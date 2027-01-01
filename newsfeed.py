@@ -26,7 +26,7 @@ import unicodedata
 # Standard ElementTree is used only to render trusted in-memory output.
 import xml.etree.ElementTree as ET  # nosec B405
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from html.parser import HTMLParser
@@ -1007,6 +1007,42 @@ def apply_source_metadata(
         article.content_kind = str(metadata.get("content_kind", "news"))
         eligible.append(article)
     return eligible
+
+
+def stable_teletekst_history(
+    fetched: list[Article], previous: list[Article], refreshed: set[str]
+) -> list[Article]:
+    """Keep the original timestamp for unchanged index headlines, not the fetch time."""
+    earlier = {a.article_id: a for a in previous if a.source in refreshed}
+    current = [
+        replace(a, published=earlier[a.article_id].published)
+        if a.source in refreshed and a.article_id in earlier else a
+        for a in fetched
+    ]
+    return [*current, *(a for a in previous if a.source not in refreshed)]
+
+
+def select_teletekst_headlines(articles: list[Article], config: dict[str, Any]) -> list[Article]:
+    sources = {str(s["name"]) for s in config["sources"] if s.get("type") == "teletekst_index"}
+    if not sources:
+        return articles
+    regular = [a for a in articles if a.source not in sources]
+    with_text = [
+        (a.published, content_tokens(a.title))
+        for a in regular if len(a.summary.strip()) >= MIN_AI_SUMMARY_CHARS and a.content_kind != "headline"
+    ]
+    # Keep Teletekst as a small supplement. Do not mark unrelated, short titles as duplicates.
+    headlines = []
+    for a in sorted((x for x in articles if x.source in sources), key=lambda x: x.published, reverse=True):
+        title = content_tokens(a.title)
+        if any(abs(a.published - published) <= timedelta(hours=24)
+               and len(title & other) >= 3 and jaccard(title, other) >= .75
+               for published, other in with_text):
+            continue
+        headlines.append(a)
+        if len(headlines) == 3:
+            break
+    return [*regular, *headlines]
 
 
 def exact_deduplicate(
@@ -2035,7 +2071,7 @@ def render_feed(
         "Nieuws uit geselecteerde bronnen, exact ontdubbeld en conservatief beoordeeld op informatiewaarde."
     )
     ET.SubElement(channel, "language").text = "nl-NL"
-    ET.SubElement(channel, "ttl").text = "30"
+    ET.SubElement(channel, "ttl").text = "15"
     ET.SubElement(channel, "lastBuildDate").text = format_datetime(generated_at)
     ET.SubElement(
         channel,
@@ -2268,7 +2304,11 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
         fetched.extend(articles)
         source_statuses.append(source_status)
 
-    eligible_articles = apply_source_metadata([*fetched, *previous], config["sources"])
+    teletext_sources = {str(s["name"]) for s in config["sources"] if s.get("type") == "teletekst_index"}
+    refreshed = {s.name for s in source_statuses if s.ok and s.name in teletext_sources}
+    eligible_articles = apply_source_metadata(
+        stable_teletekst_history(fetched, previous, refreshed), config["sources"]
+    )
     history, url_removed = exact_deduplicate(eligible_articles, url_only=True)
     history_bytes = render_feed(history, now, public_base_url, include_history_metadata=True)
     aliases: dict[str, list[Article]] = {}
@@ -2310,6 +2350,7 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
         for article in final_articles
         if article.published >= source_cutoffs.get(article.source, cutoff)
     ]
+    final_articles = select_teletekst_headlines(final_articles, config)
 
     status: dict[str, Any] = {
         "generated_at": now.isoformat(),
