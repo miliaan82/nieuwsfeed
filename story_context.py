@@ -159,3 +159,13 @@ def context_excerpt(article, limit=190):
     if len(title) > limit:
         return title[:limit-1].rsplit(" ", 1)[0] + "…"
     return title
+
+
+def context_note(article):
+    """Short attributed excerpt; never substitute a headline for corroboration."""
+    if not usable_summary(article):
+        return ""
+    words = article.summary.split()
+    if len(words) <= 23:
+        return " ".join(words)
+    return " ".join(words[:23]).rstrip(",;:") + "…"

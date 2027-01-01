@@ -170,6 +170,42 @@
       "enabled": true
     },
     {
+      "name": "Europees Parlement — Pers",
+      "source_group": "eu-parliament",
+      "url": "https://www.europarl.europa.eu/rss/doc/press-releases/en.xml",
+      "article_domains": ["europarl.europa.eu"],
+      "language": "en",
+      "history_hours": 504,
+      "enabled": true
+    },
+    {
+      "name": "Our World in Data",
+      "source_group": "our-world-in-data",
+      "url": "https://ourworldindata.org/atom.xml",
+      "article_domains": ["ourworldindata.org"],
+      "language": "en",
+      "history_hours": 504,
+      "enabled": true
+    },
+    {
+      "name": "Simon Willison — Artikelen",
+      "source_group": "simon-willison",
+      "url": "https://simonwillison.net/atom/entries/",
+      "article_domains": ["simonwillison.net"],
+      "description_max_chars": 420,
+      "language": "en",
+      "history_hours": 168,
+      "enabled": true
+    },
+    {
+      "name": "Tweakers — Nieuws",
+      "source_group": "tweakers",
+      "url": "https://tweakers.net/feeds/nieuws.xml",
+      "article_domains": ["tweakers.net"],
+      "language": "nl",
+      "enabled": true
+    },
+    {
       "name": "AI Report",
       "url": "https://www.aireport.nl/archief?soort=n",
       "type": "newsletter_index",

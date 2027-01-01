@@ -43,7 +43,8 @@ from urllib3.util.retry import Retry
 
 from editorial_decision import editorial_review, editorial_selection, eligible_for_decision
 from editorial_profile import load_profile
-from story_context import context_excerpt, source_briefs, topic_groups, usable_summary
+from story_context import context_excerpt, context_note, source_briefs, topic_groups, usable_summary
+from editorial_signal import choose_briefing, routine_fireworks
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "config" / "sources.json"
@@ -781,7 +782,10 @@ def fetch_source(
         for entry in parsed.entries:
             title = clean_text(entry.get("title"), 500)
             link = canonicalize_url(str(entry.get("link", "")))
-            summary = clean_text(entry.get("summary") or entry.get("description"))
+            summary = clean_text(
+                entry.get("summary") or entry.get("description"),
+                min(MAX_SUMMARY_CHARS, int(source.get("description_max_chars", MAX_SUMMARY_CHARS))),
+            )
             categories = [
                 clean_text(tag.get("term"))
                 for tag in entry.get("tags", [])
@@ -2082,6 +2086,7 @@ def render_feed(
     supporting: dict[str, list[Article]] | None = None,
     source_context: dict[str, list[tuple[Article, str]]] | None = None,
     related_stories: dict[str, list[tuple[Article, str]]] | None = None,
+    briefing_order: bool = False,
     include_history_metadata: bool = False,
 ) -> bytes:
     ET.register_namespace("atom", ATOM_NS)
@@ -2101,7 +2106,7 @@ def render_feed(
         f"{{{ATOM_NS}}}link",
         {"href": f"{public_base_url}/feed.xml", "rel": "self", "type": "application/rss+xml"},
     )
-    for article in sorted(articles, key=lambda item: item.published, reverse=True):
+    for article in (articles if briefing_order else sorted(articles, key=lambda item: item.published, reverse=True)):
         item = ET.SubElement(channel, "item")
         ET.SubElement(item, "title").text = article.title
         ET.SubElement(item, "link").text = article.link
@@ -2128,16 +2133,22 @@ def render_feed(
                 label = f"{other.source} (bronprofiel: {lens})" if lens else other.source
                 target.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>')
             more = []
-            for other, label in related_links:
+            more_urls = {article.link}
+            for other, label in [
+                *((a, (editorial_labels or {}).get(a.article_id, {}).get("angle") or "Aanvullend perspectief") for a in extra_links),
+                *related_links,
+            ]:
                 url = canonicalize_url(other.link)
                 parts = urlsplit(url)
-                if parts.scheme != "https" or not parts.hostname or parts.username is not None or url in used_links:
+                if parts.scheme != "https" or not parts.hostname or parts.username is not None or url in more_urls:
                     continue
-                used_links.add(url)
+                more_urls.add(url)
+                note = context_note(other)
                 more.append(
                     f'<li><strong>{html.escape(label)}:</strong> '
                     f'<a href="{html.escape(url, quote=True)}">{html.escape(context_excerpt(other))}</a>'
-                    f' ({html.escape(other.source)})</li>'
+                    f' ({html.escape(other.source)})'
+                    + (f'<br><span>{html.escape(note)}</span>' if note else "") + "</li>"
                 )
             if source_links or lens_links or more:
                 body = f"<p>{html.escape(summary)}</p>" if summary else ""
@@ -2402,19 +2413,21 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
             "state": "decision_only_jaccard", "model": "", "dimensions": 0,
             "available": 0, "remaining": 0, "articles_requested": 0,
         }
+        candidates = [a for a in exact_unique if not routine_fireworks(a)]
         clusters = topic_groups(
-            [a for a in exact_unique if eligible_for_decision(a)],
-            candidate_clusters(exact_unique, cluster_window_hours, include_headlines=True),
+            [a for a in candidates if eligible_for_decision(a)],
+            candidate_clusters(candidates, cluster_window_hours, include_headlines=True),
         )
         decisions, relations, gemini_status = editorial_review(
-            exact_unique, clusters, api_key, DEFAULT_EDITORIAL_CACHE, now, write_atomic,
+            candidates, clusters, api_key, DEFAULT_EDITORIAL_CACHE, now, write_atomic,
             profile=profile,
         )
+        gemini_status["access"] = os.getenv("DECISION_ACCESS", "local")
         final_articles, editorial_labels, supporting = editorial_selection(
-            exact_unique, clusters, decisions, relations,
+            candidates, clusters, decisions, relations,
             profile=profile, source_context=source_context, model_context=model_context,
         )
-        gemini_status["removed"] = len(exact_unique) - len(final_articles)
+        gemini_status["removed"] = len(candidates) - len(final_articles)
     else:
         embeddings, embedding_status = get_embeddings(
             [article for article in exact_unique if article.content_kind != "headline"],
@@ -2439,6 +2452,7 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
     ]
     final_articles = select_teletekst_headlines(final_articles, config)
     related_stories = {}
+    briefing_filtered = 0
     if review_mode != "legacy":
         final_articles, related_stories = source_briefs(final_articles)
         visible_ids = {a.article_id for a in final_articles}
@@ -2448,6 +2462,9 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
                 for other, label in links:
                     if len(context) < 4 and all(a.link != other.link for a, _ in context):
                         context.append((other, label))
+        before_briefing = len(final_articles)
+        final_articles = choose_briefing(final_articles, editorial_labels, supporting, related_stories)
+        briefing_filtered = len(exact_unique) - len(candidates) + before_briefing - len(final_articles)
 
     status: dict[str, Any] = {
         "generated_at": now.isoformat(),
@@ -2475,7 +2492,8 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
         },
         "gemini": gemini_status,
         "review_mode": review_mode,
-        "stories_with_context": len(related_stories),
+        "stories_with_context": sum(bool(related_stories.get(a.article_id) or supporting.get(a.article_id)) for a in final_articles),
+        "articles_filtered_for_briefing": briefing_filtered,
         "sources_ok": sum(source.ok for source in source_statuses),
         "sources_failed": sum(not source.ok for source in source_statuses),
         "sources": [asdict(source) for source in source_statuses],
@@ -2484,7 +2502,7 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
     feed_bytes = render_feed(
         final_articles, now, public_base_url, aliases=aliases,
         editorial_labels=editorial_labels, supporting=supporting, source_context=source_context,
-        related_stories=related_stories,
+        related_stories=related_stories, briefing_order=review_mode != "legacy",
     )
     SafeET.fromstring(feed_bytes)  # Validate before replacing the published feed.
     write_atomic(public_dir / "feed.xml", feed_bytes)

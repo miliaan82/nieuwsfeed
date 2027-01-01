@@ -157,6 +157,7 @@ de repositoryvariabele `DECISION_FREE_PROJECT_CONFIRMED` op `true`.
 De reguliere publicatie gebruikt dezelfde Decision-route zonder Flash of Google-embeddings.
 Tot het gratis project is bevestigd, publiceert hij de RSS met lokale bundeling en broncontext.
 De tussentijdse kwartierverversing doet geen nieuwe modelaanvragen.
+Controleer na inschakelen `gemini.successful_requests` in `status.json`.
 
 Voor een lokale proef kun je `DECISION_PROFILE_FILE` naar een privébestand
 laten wijzen, bijvoorbeeld de JSON-export van de reader. Zet het profiel niet in

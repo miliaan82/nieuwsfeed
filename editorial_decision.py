@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 MODEL = "gemini-decision-2"
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
-RUBRIC = "decision-editorial-v3"
+RUBRIC = "decision-editorial-v4"
 BATCH_SIZE = 16
 PAGES = {
     "p110_ai": "AI, technologie of agents",
@@ -35,14 +35,15 @@ SENSITIVE = re.compile(
     r"(?i:(?:api[_ -]?key|token|password|wachtwoord)\s*[:=]\s*\S+)"
 )
 SHAPE = {
-    "public": "Nationaal, Europees of geopolitiek van publiek belang: concreet besluit, patroon, risico, toetsbaar gevolg of waarschuwing. Geen los incident zonder aantoonbare bredere betekenis.",
-    "practical": "Concrete bruikbare tip, techniek, maakidee of regionaal uitje; een uitje heeft activiteit, plaats én datum of periode. Geen pure promotie.",
+    "public": "Belangrijke, aantoonbare beleidswijziging, besluit, risico of waarschuwing met wezenlijke gevolgen voor Nederland, Europa of geopolitiek. Een losse reactie, incident of herhaalde dagstand is niet belangrijk op zichzelf.",
+    "trend": "Toetsbare ontwikkeling over langere tijd, onderzoek of data die een patroon of structurele verandering laten zien. Niet één gebeurtenis of één dag met opvallende cijfers.",
+    "practical": "Een concrete instructie, tutorial, techniek of maakidee die de lezer kan toepassen. Een regionaal uitje vermeldt activiteit, plaats en datum of periode. Geen productpromotie of oppervlakkige aankondiging.",
     "analysis": "Herkenbare analyse of opinie met een concreet argument én zichtbare feiten, gegevens of bronnen ter ondersteuning, niet alleen een stelling.",
-    "noise": "Duidelijk gossip, sport, sensatie, promotie of een los incident zonder bredere betekenis. Bij mogelijke publieke gevolgen of te weinig informatie: niet bevestigen.",
+    "noise": "Gossip, sport, sensatie, promotie, een losse reactie of dagincident zonder blijvende betekenis. Bij mogelijke publieke gevolgen of te weinig informatie: niet bevestigen.",
     "summary": "De RSS-omschrijving vermeldt de gebeurtenis of het argument en concrete details; geen lege tekst, teaser, promotie of herhaling van de titel.",
     "uncertain": "De broninformatie noemt uitdrukkelijk voorlopige cijfers, onenigheid over feiten of een belangrijke inhoudelijke onzekerheid. Geen modeltwijfel als bronfeit presenteren.",
 }
-ROUTES = {"kern": "Kernnieuws", "duiding": "Duiding", "praktisch": "Praktisch", "twijfel": "Twijfel"}
+ROUTES = {"kern": "Kernnieuws", "trend": "Trend", "duiding": "Duiding", "praktisch": "Praktisch", "twijfel": "Twijfel", "ruis": "Dagruis"}
 RELATIONS = {
     "duplicate": "Dezelfde concrete gebeurtenis en geen aantoonbaar onderscheidend feit, bron of perspectief; beide beschrijvingen zijn voldoende, of de titel identificeert de gebeurtenis ondubbelzinnig.",
     "left_adds": "Zelfde concrete gebeurtenis; het linker artikel voegt controleerbaar meer toe, zoals nieuwe feiten, primaire bron, gevolgen, expertise, nuance of duiding.",
@@ -262,7 +263,7 @@ def read_cache(path):
     return {"version": RUBRIC, "items": {}, "pairs": {}, "pause_until": ""}
 
 
-def editorial_review(articles, clusters, key, path, now, save, max_requests=8, *, profile=None):
+def editorial_review(articles, clusters, key, path, now, save, max_requests=12, *, profile=None):
     profile = profile or Profile()
     eligible = [a for a in articles if eligible_for_decision(a)]
     allowed = {a.article_id for a in eligible}
@@ -302,7 +303,7 @@ def editorial_review(articles, clusters, key, path, now, save, max_requests=8, *
         "state": "no_reviewable_candidates", "model": MODEL, "mode": "decision",
         "clusters_found": sum(len(g) > 1 for g in groups),
         "clusters_sent": 0, "articles_sent": 0,
-        "requests": 0, "cache_hits": cached,
+        "requests": 0, "successful_requests": 0, "cache_hits": cached,
         "pending_items": len(hashes) - cached,
     }
     if work and not key:
@@ -354,6 +355,7 @@ def editorial_review(articles, clusters, key, path, now, save, max_requests=8, *
                 break
             item_cache.update(item_updates)
             pair_cache.update(pair_updates)
+            status["successful_requests"] += 1
             status["state"] = "ok"
         if work and status["state"] == "ok":
             status["state"] = "decision_budget"
@@ -377,7 +379,7 @@ def editorial_selection(articles, clusters, decisions, relations, *, profile=Non
     def reject(item):
         evidence = decisions.get(item.article_id)
         return evidence and evidence.get("noise", 0) >= .95 and max(
-            evidence.get("public", 1), evidence.get("practical", 1), evidence.get("analysis", 1),
+            evidence.get("public", 1), evidence.get("practical", 1), evidence.get("analysis", 1), evidence.get("trend", 1),
         ) <= .15
 
     def relation(left, right):
@@ -399,9 +401,11 @@ def editorial_selection(articles, clusters, decisions, relations, *, profile=Non
         interest = profile.topics.get(result.get("page") or topic_hint(item), 0)
         route = (
             "kern" if result.get("public", 0) >= .75 else
+            "trend" if result.get("trend", 0) >= .75 else
             "duiding" if result.get("analysis", 0) >= .75 else
             "praktisch" if result.get("practical", 0) >= .75 else
-            "praktisch" if result.get("fit", 0) >= .85 and result.get("noise", 1) <= .15 else "twijfel"
+            "praktisch" if result.get("fit", 0) >= .85 and result.get("noise", 1) <= .15 else
+            "ruis" if result.get("noise", 0) >= .85 else "twijfel"
         ) if result else ""
         return {
             "page": result.get("page", ""), "editorial": ROUTES.get(route, ""),
