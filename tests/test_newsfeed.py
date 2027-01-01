@@ -5,7 +5,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import requests
@@ -13,6 +13,8 @@ import requests
 from newsfeed import (
     Article,
     ExclusionRules,
+    NewsletterIndexParser,
+    apply_source_metadata,
     build_source_cutoffs,
     candidate_clusters,
     canonicalize_url,
@@ -20,6 +22,7 @@ from newsfeed import (
     enrich_missing_summaries,
     encode_embedding,
     exact_deduplicate,
+    fetch_newsletter_index,
     fetch_embedding_batch,
     fetch_metadata_description,
     gemini_payload,
@@ -684,6 +687,57 @@ class NewsfeedTests(unittest.TestCase):
         root = ET.fromstring(feed)
         self.assertEqual(root.tag, "rss")
         self.assertEqual(root.findtext("./channel/item/title"), "Titel & nuance")
+
+    def test_newsletter_index_uses_only_allowed_article_links_and_dates(self):
+        parser = NewsletterIndexParser(
+            "https://www.aireport.nl/archief?soort=n", "www.aireport.nl", r"/artikel/[a-z0-9-]+"
+        )
+        parser.feed("""
+        <a href="/artikel/claude-nieuws?token=private#tracking">
+          <h3>Oorspronkelijke kop</h3><span class="meta dat">17 dec 2026</span>
+        </a>
+        <a href="https://redirect.example/artikel/offsite">17 dec 2026</a>
+        <a href="https://user:pass@www.aireport.nl/artikel/privé">17 dec 2026</a>
+        <a href="/inloggen">Inloggen</a>
+        """)
+        self.assertEqual(parser.cards, {
+            "https://www.aireport.nl/artikel/claude-nieuws": datetime(2026, 12, 17, tzinfo=timezone.utc)
+        })
+
+    def test_newsletter_notices_never_copy_text_or_enter_clustering(self):
+        source = {
+            "name": "AI Report",
+            "url": "https://www.aireport.nl/archief?soort=n",
+            "type": "newsletter_index",
+            "index_host": "www.aireport.nl",
+            "article_path_pattern": r"/artikel/[a-z0-9-]+",
+            "notice_kind": "nieuwsbrief",
+            "content_kind": "headline",
+            "metadata_enrichment": False,
+        }
+        session = MagicMock()
+        response = session.get.return_value.__enter__.return_value
+        response.status_code = 200
+        response.headers = {"Content-Type": "text/html"}
+        response.raw.read.return_value = b"""
+        <a href="/artikel/claude-a?token=do-not-publish">Oorspronkelijke kop <time datetime="2026-09-22"></time></a>
+        <a href="/artikel/claude-b"><time datetime="2026-09-22"></time></a>
+        """
+        items, count = fetch_newsletter_index(session, source, NOW, NOW - timedelta(days=7))
+        self.assertEqual(count, 2)
+        self.assertEqual(exact_deduplicate(items), (items, 0))
+        self.assertEqual(candidate_clusters(items, 36), [])
+        items[0].summary = "Oude tekst uit de vorige feed"
+        items[0].title = "Oorspronkelijke kop uit historie"
+        items[0].link += "?token=private"
+        old = article("old", "Originele titel", "https://www.aireport.nl/p/oud", "Volledige tekst", "AI Report")
+        items = apply_source_metadata([*items, old], [source])
+        xml = render_feed(items, NOW, "https://example.com").decode()
+        self.assertEqual(len(items), 2)
+        self.assertIn("nieuwsbrief over Claude", xml)
+        for value in ("Oorspronkelijke kop", "Oude tekst", "Volledige tekst", "token=", "/p/oud"):
+            self.assertNotIn(value, xml)
+        session.get.assert_called_once_with(source["url"], timeout=(8, 25), stream=True, allow_redirects=False)
 
     def test_exact_dpg_duplicates_prefer_configured_source_and_credit_other(self):
         primary = article("a", "Proef met nieuwe subsidie", "https://a.example/1", "De subsidie start in juni.", "de Volkskrant")

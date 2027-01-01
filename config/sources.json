@@ -171,11 +171,42 @@
     },
     {
       "name": "AI Report",
-      "url": "https://www.aireport.nl/archive",
-      "type": "beehiiv_archive",
-      "article_domains": ["aireport.nl"],
+      "url": "https://www.aireport.nl/archief?soort=n",
+      "type": "newsletter_index",
+      "index_host": "www.aireport.nl",
+      "article_path_pattern": "/artikel/[a-z0-9][a-z0-9-]*",
+      "notice_kind": "nieuwsbrief",
+      "content_kind": "headline",
+      "metadata_enrichment": false,
       "language": "nl",
-      "history_hours": 240,
+      "history_hours": 504,
+      "enabled": true
+    },
+    {
+      "name": "Turing Station",
+      "url": "https://turingstation.nl/nieuwsbrief",
+      "type": "newsletter_index",
+      "index_host": "turingstation.nl",
+      "article_path_pattern": "/nieuwsbrief/[a-z0-9-]+/[a-z0-9][a-z0-9-]*",
+      "notice_kind": "nieuwsbrief",
+      "content_kind": "headline",
+      "metadata_enrichment": false,
+      "language": "nl",
+      "history_hours": 504,
+      "enabled": true
+    },
+    {
+      "name": "Turing Station — Gidsen",
+      "url": "https://turingstation.nl/kennis/guides",
+      "type": "newsletter_index",
+      "index_host": "turingstation.nl",
+      "article_path_pattern": "/kennis/guides/[a-z0-9][a-z0-9-]*",
+      "notice_kind": "gids",
+      "content_kind": "headline",
+      "use_first_seen": true,
+      "metadata_enrichment": false,
+      "language": "nl",
+      "history_hours": 504,
       "enabled": true
     }
   ]

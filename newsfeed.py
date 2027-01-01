@@ -51,6 +51,7 @@ DEFAULT_EMBEDDING_CACHE = DEFAULT_CACHE_DIR / "embeddings.json"
 DEFAULT_METADATA_CACHE = DEFAULT_CACHE_DIR / "metadata.json"
 DEFAULT_PREVIOUS_FEED_CACHE = DEFAULT_CACHE_DIR / "previous-feed.xml"
 DEFAULT_REVIEW_CACHE = DEFAULT_CACHE_DIR / "gemini-reviews.json"
+DEFAULT_ARCHIVE_SEEN = DEFAULT_CACHE_DIR / "archive-first-seen.json"
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_EMBEDDING_ENDPOINT = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:batchEmbedContents"
@@ -253,6 +254,78 @@ class TeletekstIndexParser(HTMLParser):
                 if len(title) >= 10:
                     headlines[page] = title
         return headlines
+
+
+class NewsletterIndexParser(HTMLParser):
+    """Read only article link paths and card dates, never article bodies."""
+
+    def __init__(self, base: str, host: str, path_pattern: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base = base
+        self.host = host
+        self.path_pattern = path_pattern
+        self.cards: dict[str, datetime | None] = {}
+        self.link = ""
+        self.parts: list[str] = []
+        self.date: datetime | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {key: value or "" for key, value in attrs}
+        if tag == "a":
+            self.link = newsletter_link(urljoin(self.base, values.get("href", "")), self.host, self.path_pattern)
+            self.parts = []
+            self.date = None
+        elif tag == "time" and self.link:
+            self.date = newsletter_date(values.get("datetime", ""))
+
+    def handle_data(self, data: str) -> None:
+        if self.link:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self.link:
+            date = self.date or newsletter_date(" ".join(self.parts))
+            if self.link not in self.cards or date is not None:
+                self.cards[self.link] = date
+            self.link = ""
+            self.parts = []
+
+
+NL_MONTHS = (
+    "januari", "februari", "maart", "april", "mei", "juni",
+    "juli", "augustus", "september", "oktober", "november", "december",
+)
+
+
+def newsletter_date(value: str) -> datetime | None:
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\S+)?", value):
+        try:
+            return ensure_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
+        except ValueError:
+            return None
+    pattern = r"\b(\d{1,2})\s+([a-z]+)\.?\s+(20\d{2})\b"
+    for day, month, year in re.findall(pattern, value.casefold()):
+        for number, name in enumerate(NL_MONTHS, 1):
+            if month in (name, name[:3]) or (month, number) in {("mrt", 3), ("sept", 9)}:
+                try:
+                    return datetime(int(year), number, int(day), tzinfo=timezone.utc)
+                except ValueError:
+                    return None
+    return None
+
+
+def newsletter_link(value: str, host: str, path_pattern: str) -> str:
+    try:
+        parts = urlsplit(value)
+        if (
+            parts.scheme != "https"
+            or parts.netloc.lower() != host
+            or not re.fullmatch(path_pattern, parts.path)
+        ):
+            return ""
+        return urlunsplit(("https", host, parts.path, "", ""))
+    except ValueError:
+        return ""
 
 
 @dataclass(slots=True)
@@ -616,13 +689,20 @@ def fetch_source(
     url = str(source["url"])
     status_url = str(source.get("source_url", url))
     try:
+        source_type = str(source.get("type", "rss"))
+        if source_type == "newsletter_index":
+            articles, fetched_items = fetch_newsletter_index(session, source, now, cutoff)
+            return articles, SourceStatus(
+                name=name, url=status_url, ok=True, fetched_items=fetched_items,
+                accepted_items=len(articles), excluded_items=0,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
         response = session.get(url, timeout=(8, 25), stream=True)
         response.raise_for_status()
         raw = response.raw.read(MAX_FEED_BYTES + 1, decode_content=True)
         if len(raw) > MAX_FEED_BYTES:
             raise ValueError(f"feed is groter dan {MAX_FEED_BYTES} bytes")
 
-        source_type = str(source.get("type", "rss"))
         if source_type == "teletekst_index":
             content_type = response.headers.get("Content-Type", "").casefold()
             if content_type and "html" not in content_type:
@@ -760,6 +840,78 @@ def parse_iso_datetime(value: str | None, fallback: datetime) -> datetime:
         return fallback
 
 
+NEWSLETTER_TOPICS = (
+    "Hermes", "Obsidian", "ChatGPT", "Claude", "Gemini", "OpenAI", "Anthropic",
+)
+
+
+def newsletter_notice_title(source_name: str, kind: str, link: str, published: datetime | None) -> str:
+    words = set(re.split(r"[^a-z0-9]+", urlsplit(link).path.rsplit("/", 1)[-1].lower()))
+    topics = [name for name in NEWSLETTER_TOPICS if name.lower() in words][:2]
+    topic = f" over {' en '.join(topics)}" if topics else ""
+    date = f" ({published:%d-%m-%Y})" if published else ""
+    return f"{source_name}: {kind}{topic}{date}"
+
+
+def fetch_newsletter_index(
+    session: requests.Session, source: dict[str, Any], now: datetime, cutoff: datetime
+) -> tuple[list[Article], int]:
+    name = str(source["name"])
+    url = str(source["url"])
+    host = str(source["index_host"])
+    pattern = str(source["article_path_pattern"])
+    kind = str(source["notice_kind"])
+    with session.get(url, timeout=(8, 25), stream=True, allow_redirects=False) as response:
+        response.raise_for_status()
+        if response.status_code != 200 or "html" not in response.headers.get("Content-Type", "").lower():
+            raise ValueError("verwacht een openbare HTML-index zonder doorverwijzing")
+        raw = response.raw.read(MAX_FEED_BYTES + 1, decode_content=True)
+    if len(raw) > MAX_FEED_BYTES:
+        raise ValueError("nieuwsbriefindex te groot")
+    parser = NewsletterIndexParser(url, host, pattern)
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    if not parser.cards:
+        raise ValueError("nieuwsbriefindex bevat geen herkenbare links")
+
+    seen: dict[str, str] = {}
+    if source.get("use_first_seen"):
+        try:
+            data = json.loads(DEFAULT_ARCHIVE_SEEN.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                seen = {key: value for key, value in data.items() if isinstance(value, str)}
+        except (OSError, ValueError):
+            pass
+
+    articles = []
+    for link, date in parser.cards.items():
+        article_id = stable_article_id(link, name, "", "")
+        if date is None:
+            if not source.get("use_first_seen"):
+                continue
+            stamp = seen.setdefault(article_id, now.isoformat())
+            published = parse_iso_datetime(stamp, now)
+        else:
+            if date > now + timedelta(hours=24):
+                continue
+            published = min(date, now)
+        if published < cutoff:
+            continue
+        articles.append(Article(
+            article_id=article_id,
+            title=newsletter_notice_title(name, kind, link, date),
+            link=link,
+            summary="Lees de oorspronkelijke publicatie bij de uitgever.",
+            source=name,
+            source_url=url,
+            published=published,
+            fetched_at=now,
+            content_kind="headline",
+        ))
+    if source.get("use_first_seen"):
+        write_atomic(DEFAULT_ARCHIVE_SEEN, json.dumps(seen, sort_keys=True) + "\n")
+    return articles, len(parser.cards)
+
+
 def build_source_cutoffs(
     sources: Iterable[dict[str, Any]],
     now: datetime,
@@ -820,6 +972,7 @@ def load_previous_articles(
                 source_url=source_url,
                 published=published,
                 fetched_at=parse_iso_datetime(entry.get("nf_fetchedat"), published),
+                content_kind="headline" if entry.get("nf_contentkind") == "headline" else "news",
                 author=clean_text(entry.get("nf_author"), 160),
                 section=clean_text(entry.get("nf_section"), 160),
             )
@@ -829,6 +982,31 @@ def load_previous_articles(
 
 def same_dpg(left: Article, right: Article) -> bool:
     return left.source_group == right.source_group == "dpg" and left.source != right.source
+
+
+def apply_source_metadata(
+    articles: Iterable[Article], sources: list[dict[str, Any]]
+) -> list[Article]:
+    sources_by_name = {str(source["name"]): source for source in sources}
+    eligible = []
+    for article in articles:
+        metadata = sources_by_name.get(article.source, {})
+        if metadata.get("type") == "newsletter_index":
+            link = newsletter_link(article.link, metadata["index_host"], metadata["article_path_pattern"])
+            if not link:
+                # Do not republish old archive items collected by the previous adapter.
+                continue
+            article.link = link
+            article.source_url = metadata["url"]
+            date = None if metadata.get("use_first_seen") else article.published
+            article.title = newsletter_notice_title(article.source, metadata["notice_kind"], link, date)
+            article.summary = "Lees de oorspronkelijke publicatie bij de uitgever."
+            article.author = article.section = ""
+        article.source_group = str(metadata.get("source_group", ""))
+        article.source_priority = int(metadata.get("source_priority", 100))
+        article.content_kind = str(metadata.get("content_kind", "news"))
+        eligible.append(article)
+    return eligible
 
 
 def exact_deduplicate(
@@ -853,7 +1031,7 @@ def exact_deduplicate(
             continue
         if url_key:
             seen_urls.add(url_key)
-        if not url_only and all(content_key) and content_key in seen_content:
+        if not url_only and article.content_kind != "headline" and all(content_key) and content_key in seen_content:
             kept_index = seen_content[content_key]
             kept = unique[kept_index]
             if aliases is not None and same_dpg(kept, article):
@@ -864,7 +1042,7 @@ def exact_deduplicate(
                     aliases.setdefault(kept.article_id, []).append(article)
             removed += 1
             continue
-        if not url_only and all(content_key):
+        if not url_only and article.content_kind != "headline" and all(content_key):
             seen_content[content_key] = len(unique)
         unique.append(article)
     return unique, removed
@@ -2090,13 +2268,8 @@ def build(config_path: Path, public_dir: Path) -> dict[str, Any]:
         fetched.extend(articles)
         source_statuses.append(source_status)
 
-    source_metadata = {str(source["name"]): source for source in config["sources"]}
-    for article in [*fetched, *previous]:
-        metadata = source_metadata.get(article.source, {})
-        article.source_group = str(metadata.get("source_group", ""))
-        article.source_priority = int(metadata.get("source_priority", 100))
-        article.content_kind = str(metadata.get("content_kind", "news"))
-    history, url_removed = exact_deduplicate([*fetched, *previous], url_only=True)
+    eligible_articles = apply_source_metadata([*fetched, *previous], config["sources"])
+    history, url_removed = exact_deduplicate(eligible_articles, url_only=True)
     history_bytes = render_feed(history, now, public_base_url, include_history_metadata=True)
     aliases: dict[str, list[Article]] = {}
     exact_unique, content_removed = exact_deduplicate(history, aliases)

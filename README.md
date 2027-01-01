@@ -136,6 +136,10 @@ Voor NOS Teletekst worden alleen koppen en paginalinks uit pagina's 101–103
 verwerkt. Sportpagina's en de tekst van de detailpagina's worden niet opgehaald;
 Teletekst-items krijgen daardoor geen inhoudelijke Flash-beoordeling.
 
+AI Report en Turing Station (nieuwsbrieven en gidsen) verschijnen als korte
+leesmeldingen met een link naar de uitgever. Alleen de openbare indexen worden
+opgehaald. Er wordt geen nieuwsbrieftekst gepubliceerd of naar Gemini gestuurd.
+
 Bij een nieuw gratis project kan de embeddingcache zich over meerdere runs vullen
 door `EMBEDDING_MAX_NEW_PER_RUN`. Een HTTP 429 betekent dat het gratis quotum of
 de tijdelijke snelheidslimiet is bereikt; de run blijft dan veilig werken met de
