@@ -144,3 +144,22 @@ Bij een nieuw gratis project kan de embeddingcache zich over meerdere runs vulle
 door `EMBEDDING_MAX_NEW_PER_RUN`. Een HTTP 429 betekent dat het gratis quotum of
 de tijdelijke snelheidslimiet is bereikt; de run blijft dan veilig werken met de
 reeds beschikbare embeddings en lokale tekstvergelijking.
+
+## Proef met Decision 2
+
+Start **Actions → Update news feed → Run workflow** op de proefbranch,
+of vanaf `main` met `decision_trial`.
+De proef publiceert niet naar Pages en gebruikt een aparte cache. Open het
+artefact `decision-preview` voor de RSS en de aantallen in `status.json`.
+Zonder bevestiging draait de proef zonder model. Controleer eerst dat de sleutel
+bij een gratis Google-project zonder actieve facturering hoort en zet dan
+de repositoryvariabele `DECISION_FREE_PROJECT_CONFIRMED` op `true`.
+De reguliere publicatie gebruikt dezelfde Decision-route zonder Flash of Google-embeddings.
+Tot het gratis project is bevestigd, publiceert hij de RSS met lokale bundeling en broncontext.
+De tussentijdse kwartierverversing doet geen nieuwe modelaanvragen.
+
+Voor een lokale proef kun je `DECISION_PROFILE_FILE` naar een privébestand
+laten wijzen, bijvoorbeeld de JSON-export van de reader. Zet het profiel niet in
+de repository. Drie netto stemmen op verschillende berichten geven een rubriek
+meer of minder gewicht; expliciete gewichten gaan voor. Alleen passende signalen
+gaan mee naar Decision. De export en leesgeschiedenis worden niet doorgestuurd.
